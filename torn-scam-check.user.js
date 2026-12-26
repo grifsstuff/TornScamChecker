@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn - Am I Going To Be Scammed?
 // @namespace    torn-scam-check
-// @version      1.3.1
+// @version      1.4.0
 // @updateURL    https://raw.githubusercontent.com/grifsstuff/TornScamChecker/main/torn-scam-check.user.js
 // @downloadURL  https://raw.githubusercontent.com/grifsstuff/TornScamChecker/main/torn-scam-check.user.js
 // @description  Scam risk check on profiles, private chats and received mail, using the official Torn API (profile + forum search)
@@ -226,6 +226,24 @@
     return { posts, truncated: !!url };
   }
 
+  // ---------- 6 hour cache ----------
+
+  const CACHE_MS = 6 * 60 * 60 * 1000;
+  const CACHE_PLAYERS = 30; // oldest are dropped beyond this, to keep storage small
+
+  function readCache() {
+    const all = load('cache', {});
+    for (const k of Object.keys(all)) if (Date.now() - all[k].at >= CACHE_MS) delete all[k];
+    return all;
+  }
+
+  function writeCache(id, entry) {
+    const all = readCache();
+    all[id] = entry;
+    Object.keys(all).sort((a, b) => all[b].at - all[a].at).slice(CACHE_PLAYERS).forEach((k) => delete all[k]);
+    try { save('cache', all); } catch (e) { /* storage full: carry on without caching */ }
+  }
+
   // ---------- UI ----------
 
   function el(tag, style, text) {
@@ -247,7 +265,22 @@
     box.append(start, result, status, actions);
 
     const say = (t) => { status.textContent = t; };
-    const state = { profile: null, matches: new Map(), done: [], truncated: false };
+    const state = { at: 0, profile: null, matches: new Map(), done: [], truncated: false };
+
+    // The three searches, keyed by the name shown under "Checked:"
+    const STAGES = {
+      'opening posts by name': () => [[state.profile.name], ['titles', 'original_posts']],
+      'replies by name': () => [[state.profile.name], ['replies']],
+      'posts by ID': () => [[String(id)], ['titles', 'all']],
+    };
+    const FIRST = 'opening posts by name';
+
+    function remember() {
+      writeCache(id, {
+        at: state.at, profile: state.profile, matches: [...state.matches.values()],
+        done: state.done, truncated: state.truncated,
+      });
+    }
 
     async function run(terms, filters, stageName) {
       for (const filter of filters) {
@@ -260,7 +293,7 @@
           }
         }
       }
-      state.done.push(stageName);
+      if (!state.done.includes(stageName)) state.done.push(stageName);
     }
 
     function render(lastFound) {
@@ -273,6 +306,9 @@
       for (const [pts, why] of s.factors) result.append(el('div', '', `${why}${pts ? ` (${pts > 0 ? '+' : ''}${pts})` : ''}`));
       result.append(el('div', '', `Different players making possible accusations: ${s.accusers}. Vouches/defences: ${s.vouches}.`));
       result.append(el('div', 'opacity:.75;', `Checked: ${state.done.join(', ')}.${state.truncated ? ' Older results were not fetched.' : ''}`));
+      const mins = Math.floor((Date.now() - state.at) / 60000);
+      const age = mins < 1 ? 'just now' : mins < 60 ? `${mins} min ago` : `${Math.floor(mins / 60)} h ${mins % 60} min ago`;
+      result.append(el('div', 'opacity:.75;', `Data fetched ${age}. Kept for 6 hours.`));
       result.append(el('div', 'opacity:.75;', 'This is keyword matching, not proof. Read the posts, and always use the trade window.'));
 
       const details = el('details', 'margin-top:8px;');
@@ -293,51 +329,93 @@
       result.append(details);
     }
 
-    function stageButton(label, work) {
+    // Runs one job at a time, so two buttons can't overwrite each other's results
+    async function busy(work) {
+      if (box.dataset.busy) return;
+      box.dataset.busy = '1';
+      try {
+        await work();
+        say('');
+      } catch (e) {
+        say(e.message);
+      } finally {
+        delete box.dataset.busy;
+      }
+    }
+
+    function button(label, work) {
       const b = el('button', BTN, label);
-      b.addEventListener('click', async () => {
-        b.disabled = true;
-        try {
-          await work();
-          say('');
-          b.remove();
-        } catch (e) {
-          say(e.message);
-          b.disabled = false;
-        }
-      });
+      b.addEventListener('click', () => busy(work));
       return b;
     }
 
     const flagged = () => [...state.matches.values()].filter((m) => m.points > 0).length;
 
-    async function stage(terms, filters, name) {
+    async function stage(name) {
       const before = flagged();
+      const [terms, filters] = STAGES[name]();
       await run(terms, filters, name);
+      remember();
       render(flagged() - before);
+      showButtons();
     }
 
-    start.addEventListener('click', async () => {
+    function showButtons() {
+      actions.textContent = '';
+      if (!state.done.includes('replies by name')) actions.append(button('Check all replies', () => stage('replies by name')));
+      if (!state.done.includes('posts by ID')) actions.append(button(`Search by ID [${id}]`, () => stage('posts by ID')));
+      actions.append(button('Refresh', refresh));
+    }
+
+    async function loadProfile() {
+      say('Loading profile...');
+      state.profile = (await api(`${API}/user/${id}/profile`, say)).profile;
+      state.at = Date.now();
+    }
+
+    // Fetch everything already checked again. The old result stays if this fails.
+    async function refresh() {
+      const old = { ...state };
+      try {
+        await loadProfile();
+        state.matches = new Map();
+        state.done = [];
+        state.truncated = false;
+        for (const name of old.done) {
+          const [terms, filters] = STAGES[name]();
+          await run(terms, filters, name);
+        }
+      } catch (e) {
+        Object.assign(state, old);
+        throw e;
+      }
+      remember();
+      render();
+      showButtons();
+    }
+
+    start.addEventListener('click', () => busy(async () => {
       start.disabled = true;
       try {
-        say('Loading profile...');
-        state.profile = (await api(`${API}/user/${id}/profile`, say)).profile;
-        await stage([state.profile.name], ['titles', 'original_posts'], 'opening posts by name');
+        await loadProfile();
+        await stage(FIRST);
+        start.remove();
         if (!load('myId', 0)) {
           const me = await api(`${API}/user/basic`, say).catch(() => null);
           if (me && me.profile) save('myId', me.profile.id);
         }
-        say('');
-        start.remove();
-        actions.append(
-          stageButton('Check all replies', () => stage([state.profile.name], ['replies'], 'replies by name')),
-          stageButton(`Search by ID [${id}]`, () => stage([String(id)], ['titles', 'all'], 'posts by ID')),
-        );
-      } catch (e) {
-        say(e.message);
+      } finally {
         start.disabled = false;
       }
-    });
+    }));
+
+    const cached = readCache()[id];
+    if (cached) {
+      Object.assign(state, cached, { matches: new Map(cached.matches.map((m) => [m.id, m])) });
+      start.remove();
+      render();
+      showButtons();
+    }
 
     return box;
   }
@@ -347,7 +425,7 @@
   }
   // ---------- where the buttons go ----------
 
-  const panels = new Map(); // keeps each player's results while you stay on the page
+  const panels = new Map(); // so closing a panel mid-search doesn't start a second search
 
   function openPanel(id) {
     let wrap = document.getElementById('scam-panel');
@@ -358,11 +436,15 @@
     }
     const close = el('button', BTN, 'Close');
     close.addEventListener('click', () => wrap.remove());
-    const isNew = !panels.has(id);
-    if (isNew) panels.set(id, build(id));
+    let box = panels.get(id);
+    if (!box || !box.dataset.busy) { // rebuild from the cache, which also drops expired results
+      box = build(id);
+      panels.set(id, box);
+    }
     wrap.textContent = '';
-    wrap.append(close, panels.get(id));
-    if (isNew) panels.get(id).querySelector('button').click(); // start the first check straight away
+    wrap.append(close, box);
+    const start = box.querySelector('button');
+    if (start.textContent.startsWith('Am I')) start.click(); // nothing cached: check straight away
   }
 
   const xid = (a) => Number((/XID=(\d+)/.exec(a.getAttribute('href') || '') || [])[1]) || 0;
