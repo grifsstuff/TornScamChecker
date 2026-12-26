@@ -1,0 +1,420 @@
+// ==UserScript==
+// @name         Torn - Am I Going To Be Scammed?
+// @namespace    torn-scam-check
+// @version      1.3.1
+// @updateURL    https://raw.githubusercontent.com/grifsstuff/TornScamChecker/main/torn-scam-check.user.js
+// @downloadURL  https://raw.githubusercontent.com/grifsstuff/TornScamChecker/main/torn-scam-check.user.js
+// @description  Scam risk check on profiles, private chats and received mail, using the official Torn API (profile + forum search)
+// @match        https://www.torn.com/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @connect      api.torn.com
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const API = 'https://api.torn.com/v2';
+  const MAX_PAGES = 5;      // 20 posts per page, per search
+  const WINDOW = 200;       // characters either side of a name/ID that keywords must fall in
+
+  // [label, regex, points]. Edit these to tune the script.
+  const KEYWORDS = [
+    ['scam',           /\bscam(s|med|mer|mers|ming)?\b/i, 10],
+    ['ripped off',     /\brip(ped)?[ -]?(me |us )?off\b|\bripper\b/i, 8],
+    ['stole',          /\b(stole|stolen|steals?|thief|theft)\b/i, 7],
+    ['never paid',     /\b(never|didn'?t|did not|hasn'?t|won'?t|refus\w+ to) (pay|paid|return|returned|send|sent|repay|repaid)\b/i, 8],
+    ['ran off',        /\b(ran|run|made) off with\b|\bdisappeared with\b|\bkept (my|the) (money|cash|items?|property|company)\b/i, 8],
+    ['fake / bait',    /\b(fake|bait[ -]?and[ -]?switch|switched the|swapped the|price switch)\b/i, 5],
+    ['buymug',         /\b(buy|bazaar)[ -]?mug(s|ged|ger|ging)?\b/i, 6],
+    ['trademug',       /\btrade[ -]?mug(s|ged|ger|ging)?\b/i, 7],
+    ['loan / invest',  /\b(loan shark|ponzi|double your|investment scam|defaulted)\b/i, 5],
+    ['warning',        /\b(beware|avoid|do ?n[o']t trust|untrustworthy|blacklist(ed)?|warning)\b/i, 4],
+  ];
+
+  // Defences and vouches. These are removed from the text BEFORE keyword matching.
+  const VOUCH = /\b(not (a )?scam(mer)?|never scam(med|s)?|didn'?t scam|no scam(mer)?s?|anti[ -]?scam|legit|trustworthy|trusted|vouch(ed|ing)?|smooth (trade|transaction)|paid (me )?(back|out|in full|instantly))\b/gi;
+
+  // ---------- analysis (pure functions) ----------
+
+  const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  function plain(html) {
+    return new DOMParser().parseFromString(String(html || ''), 'text/html').body.textContent.replace(/\s+/g, ' ');
+  }
+
+  function analysePost(post, target) {
+    if (post.author && post.author.id === target.id) return null; // ignore their own posts
+    const title = String(post.thread_title || '');
+    const body = plain(post.content);
+    // Whole-token match, so "Bob" doesn't match "Bobby" and ID 123 doesn't match 41234
+    const who = new RegExp(`(?<![A-Za-z0-9_-])(${esc(target.name)}|${target.id})(?![A-Za-z0-9_-])`, 'gi');
+
+    const windows = [];
+    let m;
+    while ((m = who.exec(body)) && windows.length < 5) {
+      windows.push(body.slice(Math.max(0, m.index - WINDOW), m.index + m[0].length + WINDOW));
+    }
+    who.lastIndex = 0;
+    const namedInTitle = who.test(title);
+    if (namedInTitle) windows.push(title + ' ' + body.slice(0, WINDOW * 2));
+    if (!windows.length) return null;
+
+    const near = windows.join(' | ');
+    const vouches = (near.match(VOUCH) || []).length;
+    // A thread titled e.g. "Scammer alert" makes a name mention inside it relevant
+    const haystack = (near + ' | ' + title).replace(VOUCH, ' ');
+    const hits = KEYWORDS.filter(([, re]) => re.test(haystack));
+
+    let points = 0;
+    if (hits.length) {
+      const best = Math.max(...hits.map((h) => h[2]));
+      points = best + Math.min(4, hits.length - 1);
+      if (namedInTitle) points *= 1.8;
+      const ageDays = (Date.now() / 1000 - post.created_time) / 86400;
+      points *= ageDays < 180 ? 1 : ageDays < 730 ? 0.6 : 0.3;
+      if (post.author && post.author.karma < 10) points *= 0.6;
+      if (vouches) points *= 0.5;
+    }
+    const at = Math.max(0, near.search(who));
+    return {
+      id: post.id, threadId: post.thread_id, forumId: post.forum_id, title,
+      author: post.author ? post.author.username : '?',
+      authorId: post.author ? post.author.id : 0,
+      time: post.created_time, tags: hits.map((h) => h[0]), points, vouches, namedInTitle,
+      snippet: near.slice(Math.max(0, at - 80), at + 160),
+    };
+  }
+
+  function profileFactors(p) {
+    const out = [];
+    const ratio = p.friends / Math.max(1, p.enemies);
+    const total = p.friends + p.enemies;
+    if (total >= 10 && ratio < 0.25) out.push([12, `Far more enemies than friends (${p.friends} / ${p.enemies})`]);
+    else if (total >= 10 && ratio < 1) out.push([6, `More enemies than friends (${p.friends} / ${p.enemies})`]);
+    else out.push([0, `Friends / enemies: ${p.friends} / ${p.enemies}`]);
+
+    if (p.age < 30) out.push([12, `Very new account (${p.age} days)`]);
+    else if (p.age < 180) out.push([6, `Young account (${p.age} days)`]);
+    else if (p.age > 1825) out.push([-5, `Old account (${p.age} days)`]);
+
+    if (p.karma < 0) out.push([8, `Negative forum karma (${p.karma})`]);
+    else if (p.karma > 500) out.push([-4, `High forum karma (${p.karma})`]);
+
+    const state = p.status && p.status.state;
+    if (state === 'Federal' || state === 'Fallen') out.push([20, `Account status: ${state}`]);
+    return out;
+  }
+
+  function score(profile, matches) {
+    const factors = profileFactors(profile);
+    const base = factors.reduce((a, f) => a + f[0], 0);
+
+    // Each accuser counts once (their strongest post), so one angry person can't max the score
+    const byAuthor = new Map();
+    for (const m of matches) {
+      if (m.points > 0) byAuthor.set(m.authorId, Math.max(m.points, byAuthor.get(m.authorId) || 0));
+    }
+    const accusers = byAuthor.size;
+    let forum = [...byAuthor.values()].sort((a, b) => b - a).reduce((a, v, i) => a + v / (1 + i * 0.25), 0) * 1.5;
+    const vouches = matches.filter((m) => m.vouches && !m.points).length;
+    forum = Math.max(0, forum - Math.min(10, vouches * 2));
+    if (accusers === 1) forum = Math.min(forum, 30);
+
+    const total = Math.round(Math.min(100, Math.max(0, base + Math.min(80, forum))));
+    const label = total >= 60 ? 'HIGH RISK' : total >= 30 ? 'BE CAREFUL' : total >= 15 ? 'Some flags' : 'Few red flags found';
+    const colour = total >= 60 ? '#c0392b' : total >= 30 ? '#d68910' : total >= 15 ? '#b7950b' : '#1e8449';
+    return { total, label, colour, factors, accusers, vouches };
+  }
+
+  // ---------- works in both TornPDA and Tampermonkey ----------
+
+  // TornPDA swaps the text below for your API key. Elsewhere it stays as a # placeholder.
+  const PDA_KEY = '###PDA-APIKEY###';
+  const HAS_PDA_KEY = !PDA_KEY.startsWith('#');
+
+  function load(name, fallback) {
+    if (typeof GM_getValue === 'function') return GM_getValue(name, fallback);
+    const v = localStorage.getItem('scamCheck_' + name);
+    return v === null ? fallback : JSON.parse(v);
+  }
+
+  function save(name, value) {
+    if (typeof GM_setValue === 'function') GM_setValue(name, value);
+    else localStorage.setItem('scamCheck_' + name, JSON.stringify(value));
+  }
+
+  // ---------- API ----------
+
+  let calls = [];
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function getKey() {
+    if (HAS_PDA_KEY) return PDA_KEY;
+    let key = load('apiKey', '');
+    if (!key) {
+      key = (prompt('Enter a Torn PUBLIC API key.\nStored on this device and only sent to api.torn.com.') || '').trim();
+      if (key) save('apiKey', key);
+    }
+    if (!key) throw new Error('No API key entered.');
+    return key;
+  }
+
+  async function request(url) {
+    const headers = { Authorization: 'ApiKey ' + getKey() };
+    const parse = (text) => {
+      try { return JSON.parse(text); } catch (e) { throw new Error('Bad response from Torn API'); }
+    };
+    if (typeof PDA_httpGet === 'function') {
+      let timer;
+      const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Torn API timed out')), 20000); });
+      try {
+        const r = await Promise.race([PDA_httpGet(url, headers), timeout]);
+        return parse(r.responseText);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    const text = await new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method: 'GET', url, headers, timeout: 20000,
+        onload: (r) => resolve(r.responseText),
+        onerror: () => reject(new Error('Network error')),
+        ontimeout: () => reject(new Error('Torn API timed out')),
+      });
+    });
+    return parse(text);
+  }
+
+  async function api(url, say, retried) {
+    if (url.includes('/forum/search')) { // Torn allows 20 searches a minute; stay at 18
+      calls = calls.filter((t) => Date.now() - t < 60000);
+      if (calls.length >= 18) {
+        say('Waiting for the search rate limit...');
+        await sleep(60000 - (Date.now() - calls[0]));
+      }
+      calls.push(Date.now());
+    }
+    const data = await request(url);
+    if (data.error) {
+      if (data.error.code === 5 && !retried) {
+        say('Rate limited, retrying in 60s...');
+        await sleep(60000);
+        return api(url, say, true);
+      }
+      if (data.error.code === 2) save('apiKey', '');
+      throw new Error(`API error ${data.error.code}: ${data.error.error}`);
+    }
+    return data;
+  }
+
+  async function search(term, filter, say) {
+    let url = `${API}/forum/search?name=${encodeURIComponent('"' + term + '"')}&filters=${filter}`;
+    const posts = [];
+    let pages = 0;
+    while (url && pages < MAX_PAGES) {
+      say(`Searching ${filter.replace('_', ' ')} for ${term} (page ${pages + 1})...`);
+      const data = await api(url, say);
+      posts.push(...(data.search || []));
+      pages++;
+      const next = data._metadata && data._metadata.links && data._metadata.links.next;
+      url = data.search && data.search.length && next && next.startsWith('https://api.torn.com/') ? next : null;
+    }
+    return { posts, truncated: !!url };
+  }
+
+  // ---------- UI ----------
+
+  function el(tag, style, text) {
+    const n = document.createElement(tag);
+    if (style) n.style.cssText = style;
+    if (text !== undefined) n.textContent = text; // textContent only: forum text is untrusted
+    return n;
+  }
+
+  const BTN = 'padding:7px 14px;margin:6px 6px 0 0;border:0;border-radius:4px;background:#444;color:#fff;font-weight:bold;cursor:pointer;';
+
+  function build(id) {
+    const box = el('div', 'margin:10px 0;padding:10px;border-radius:6px;background:#222;color:#ddd;font:13px/1.5 Arial;');
+    box.className = 'scam-check';
+    const start = el('button', BTN, 'Am I going to be scammed?');
+    const result = el('div');
+    const status = el('div', 'margin-top:4px;opacity:.75;');
+    const actions = el('div');
+    box.append(start, result, status, actions);
+
+    const say = (t) => { status.textContent = t; };
+    const state = { profile: null, matches: new Map(), done: [], truncated: false };
+
+    async function run(terms, filters, stageName) {
+      for (const filter of filters) {
+        for (const term of terms) {
+          const r = await search(term, filter, say);
+          state.truncated = state.truncated || r.truncated;
+          for (const post of r.posts) {
+            const a = analysePost(post, state.profile);
+            if (a) state.matches.set(a.id, a);
+          }
+        }
+      }
+      state.done.push(stageName);
+    }
+
+    function render(lastFound) {
+      const list = [...state.matches.values()].sort((a, b) => b.points - a.points || b.time - a.time);
+      const s = score(state.profile, list);
+      result.textContent = '';
+      result.append(el('div', `margin-top:8px;padding:8px;border-radius:4px;background:${s.colour};color:#fff;font-weight:bold;font-size:15px;`,
+        `${s.label}: ${s.total}/100`));
+      if (lastFound === 0) result.append(el('div', 'margin-top:6px;font-weight:bold;', 'No scam threads found in that search.'));
+      for (const [pts, why] of s.factors) result.append(el('div', '', `${why}${pts ? ` (${pts > 0 ? '+' : ''}${pts})` : ''}`));
+      result.append(el('div', '', `Different players making possible accusations: ${s.accusers}. Vouches/defences: ${s.vouches}.`));
+      result.append(el('div', 'opacity:.75;', `Checked: ${state.done.join(', ')}.${state.truncated ? ' Older results were not fetched.' : ''}`));
+      result.append(el('div', 'opacity:.75;', 'This is keyword matching, not proof. Read the posts, and always use the trade window.'));
+
+      const details = el('details', 'margin-top:8px;');
+      details.append(el('summary', 'cursor:pointer;font-weight:bold;', `Threads and replies naming them (${list.length})`));
+      const scroller = el('div', 'max-height:350px;overflow:auto;');
+      for (const m of list) {
+        const item = el('div', 'padding:6px 0;border-top:1px solid #444;');
+        const link = el('a', 'color:#6cb4ff;font-weight:bold;', m.title || 'Thread');
+        link.href = `https://www.torn.com/forums.php#/p=threads&f=${Number(m.forumId)}&t=${Number(m.threadId)}&b=0&a=0&to=${Number(m.id)}`;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        item.append(link,
+          el('div', 'opacity:.75;', `${m.author} · ${new Date(m.time * 1000).toLocaleDateString('en-GB')} · ${m.tags.join(', ') || 'mention only'}`),
+          el('div', '', '...' + m.snippet + '...'));
+        scroller.append(item);
+      }
+      details.append(scroller);
+      result.append(details);
+    }
+
+    function stageButton(label, work) {
+      const b = el('button', BTN, label);
+      b.addEventListener('click', async () => {
+        b.disabled = true;
+        try {
+          await work();
+          say('');
+          b.remove();
+        } catch (e) {
+          say(e.message);
+          b.disabled = false;
+        }
+      });
+      return b;
+    }
+
+    const flagged = () => [...state.matches.values()].filter((m) => m.points > 0).length;
+
+    async function stage(terms, filters, name) {
+      const before = flagged();
+      await run(terms, filters, name);
+      render(flagged() - before);
+    }
+
+    start.addEventListener('click', async () => {
+      start.disabled = true;
+      try {
+        say('Loading profile...');
+        state.profile = (await api(`${API}/user/${id}/profile`, say)).profile;
+        await stage([state.profile.name], ['titles', 'original_posts'], 'opening posts by name');
+        if (!load('myId', 0)) {
+          const me = await api(`${API}/user/basic`, say).catch(() => null);
+          if (me && me.profile) save('myId', me.profile.id);
+        }
+        say('');
+        start.remove();
+        actions.append(
+          stageButton('Check all replies', () => stage([state.profile.name], ['replies'], 'replies by name')),
+          stageButton(`Search by ID [${id}]`, () => stage([String(id)], ['titles', 'all'], 'posts by ID')),
+        );
+      } catch (e) {
+        say(e.message);
+        start.disabled = false;
+      }
+    });
+
+    return box;
+  }
+
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('Reset API key', () => { save('apiKey', ''); save('myId', 0); });
+  }
+  // ---------- where the buttons go ----------
+
+  const panels = new Map(); // keeps each player's results while you stay on the page
+
+  function openPanel(id) {
+    let wrap = document.getElementById('scam-panel');
+    if (!wrap) {
+      wrap = el('div', 'position:fixed;top:60px;right:8px;width:360px;max-width:calc(100vw - 16px);max-height:80vh;overflow:auto;z-index:2147483647;box-shadow:0 4px 20px #000;background:#222;border-radius:6px;');
+      wrap.id = 'scam-panel';
+      document.body.append(wrap);
+    }
+    const close = el('button', BTN, 'Close');
+    close.addEventListener('click', () => wrap.remove());
+    const isNew = !panels.has(id);
+    if (isNew) panels.set(id, build(id));
+    wrap.textContent = '';
+    wrap.append(close, panels.get(id));
+    if (isNew) panels.get(id).querySelector('button').click(); // start the first check straight away
+  }
+
+  const xid = (a) => Number((/XID=(\d+)/.exec(a.getAttribute('href') || '') || [])[1]) || 0;
+
+  // anchor = the element the button goes after (defaults to the player's link)
+  function addTag(link, anchor = link) {
+    const id = xid(link);
+    if (!id || id === load('myId', 0)) return;
+    const next = anchor.nextElementSibling;
+    if (next && next.dataset.scamTag === String(id)) return;
+    if (next && next.dataset.scamTag) next.remove();
+    // A span, not a button: the DM header is itself a <button>
+    const b = el('span', 'flex:none;margin:0 4px;padding:1px 5px;border-radius:3px;background:#c0392b;color:#fff;font:bold 10px/14px Arial;cursor:pointer;', 'Scam?');
+    b.dataset.scamTag = String(id);
+    b.title = 'Am I going to be scammed?';
+    b.setAttribute('role', 'button');
+    // Stop the header from dragging or minimising the chat when the tag is pressed
+    for (const type of ['pointerdown', 'mousedown', 'touchstart']) b.addEventListener(type, (e) => e.stopPropagation());
+    b.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openPanel(id);
+    });
+    anchor.after(b);
+  }
+
+  function scan() {
+    // Private chats: the header's avatar links to the other player
+    document.querySelectorAll('#chatRoot [class*="header___"] a[data-label="avatar"][href*="XID="]').forEach((a) => {
+      const name = a.parentElement.querySelector('[class*="title___"]');
+      addTag(a, name || a);
+    });
+
+    // Opened mail: next to the sender's name
+    if (location.pathname === '/messages.php') {
+      document.querySelectorAll('div.reply-mail-container p.bold.m-bottom10 a[href*="XID="]').forEach((a) => addTag(a));
+    }
+
+    // Profile page: the full box at the top
+    if (location.pathname === '/profiles.php') {
+      const id = Number(new URL(location.href).searchParams.get('XID'));
+      const host = document.querySelector('.content-wrapper');
+      if (id && host && !document.getElementById('scam-profile')) {
+        const holder = el('div');
+        holder.id = 'scam-profile';
+        holder.append(build(id));
+        host.prepend(holder);
+      }
+    }
+  }
+
+  // Torn loads chat and mail after the page, so keep looking
+  scan();
+  setInterval(scan, 1000);
+})();
