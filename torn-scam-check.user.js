@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn - Am I Going To Be Scammed?
 // @namespace    torn-scam-check
-// @version      1.4.0
+// @version      1.5.0
 // @updateURL    https://raw.githubusercontent.com/grifsstuff/TornScamChecker/main/torn-scam-check.user.js
 // @downloadURL  https://raw.githubusercontent.com/grifsstuff/TornScamChecker/main/torn-scam-check.user.js
 // @description  Scam risk check on profiles, private chats and received mail, using the official Torn API (profile + forum search)
@@ -109,6 +109,9 @@
     return out;
   }
 
+  // Staff roles that aren't allowed to scam. Civilian, Reporter and every other role are scored normally.
+  const EXEMPT_ROLES = ['Admin', 'Officer', 'Moderator', 'Helper', 'Committee'];
+
   function score(profile, matches) {
     const factors = profileFactors(profile);
     const base = factors.reduce((a, f) => a + f[0], 0);
@@ -127,6 +130,12 @@
     const total = Math.round(Math.min(100, Math.max(0, base + Math.min(80, forum))));
     const label = total >= 60 ? 'HIGH RISK' : total >= 30 ? 'BE CAREFUL' : total >= 15 ? 'Some flags' : 'Few red flags found';
     const colour = total >= 60 ? '#c0392b' : total >= 30 ? '#d68910' : total >= 15 ? '#b7950b' : '#1e8449';
+    if (EXEMPT_ROLES.includes(profile.role)) {
+      return {
+        total: 0, label: `Torn ${profile.role}`, colour: '#1e8449', accusers, vouches,
+        factors: [[0, `Staff role: ${profile.role}. Staff are not allowed to scam, so the score is 0.`]],
+      };
+    }
     return { total, label, colour, factors, accusers, vouches };
   }
 
