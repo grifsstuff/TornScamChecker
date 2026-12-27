@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn - Am I Going To Be Scammed?
 // @namespace    torn-scam-check
-// @version      1.7.0
+// @version      1.8.0
 // @updateURL    https://raw.githubusercontent.com/grifsstuff/TornScamChecker/main/torn-scam-check.user.js
 // @downloadURL  https://raw.githubusercontent.com/grifsstuff/TornScamChecker/main/torn-scam-check.user.js
 // @description  Scam risk check on profiles, private chats and received mail, using the official Torn API (profile + forum search)
@@ -105,12 +105,36 @@
     };
   }
 
+  // Player-made lists: "Name [ID] | level | offence | Attack | battle stats | Proof".
+  // Matched on ID, so common names like "Hat" are safe. The battle stats figure is NOT money, so it's ignored.
+  function listEntry(post, title, body, target) {
+    const row = new RegExp(`(?:\\[${target.id}\\]|(?<![\\w=\\[])${target.id})\\]?\\s+\\d{1,3}\\s+((?:(?!\\bAttack\\b\\s+[\\d.]+[kmb])[^\\[\\]]){3,80}?)\\s+Attack\\b\\s+[\\d.]+[kmb]`, 'i').exec(body);
+    if (!row) return null;
+    const offence = row[1].trim();
+    const bad = !/\bchain\b/i.test(offence);
+    let points = 0;
+    let tags = [];
+    if (bad && /thief|theft|stole/i.test(offence)) { points = 25; tags = ['theft']; }
+    else if (bad && /scam/i.test(offence)) { points = 25; tags = ['scam']; }
+    else if (/(buy|trade|bazaar) ?mug/i.test(offence)) { points = 10; tags = [/trade ?mug/i.test(offence) ? 'trademug' : 'buymug']; }
+    if ((Date.now() / 1000 - post.created_time) / 86400 >= 730) points *= 0.5;
+    return {
+      id: post.id, threadId: post.thread_id, forumId: post.forum_id, title,
+      author: post.author ? post.author.username : '?', authorId: post.author ? post.author.id : 0,
+      time: post.created_time, tags, points, vouches: 0, namedInTitle: false, kind: points ? 'accused' : 'unclear',
+      amount: 0, listed: offence, titleOnly: false, vault: /vault/i.test(offence),
+      snippet: `${target.name} [${target.id}] is listed as: ${offence}`,
+    };
+  }
+
   function analysePost(post, target) {
     const own = !!post.author && post.author.id === target.id;
     const title = String(post.thread_title || '');
     const body = plain(post.content);
     // Their own posts only count if they say they are taking something
     if (own) return admission(post, title, body);
+    const entry = listEntry(post, title, body, target);
+    if (entry) return entry;
     // Whole-token match, so "Bob" doesn't match "Bobby" and ID 123 doesn't match 41234
     const who = new RegExp(`(?<![A-Za-z0-9_-])(${esc(target.name)}|${target.id})(?![A-Za-z0-9_-])`, 'gi');
 
@@ -260,6 +284,8 @@
     if (amount) lines.push(`Largest amount linked to them: ${money(amount)}.`);
     if (hits.some((m) => m.proof)) lines.push('A post quotes faction log lines showing them taking faction property (check it, text can be faked).');
     if (hits.some((m) => m.admitted)) lines.push('Their own post says they are taking faction or company property.');
+    const listed = [...new Set(hits.filter((m) => m.listed).map((m) => m.listed))];
+    if (listed.length) lines.push(`On a player-made list as: ${listed.join(', ')}.`);
     lines.push(`Most recent: ${new Date(Math.max(...hits.map((m) => m.time)) * 1000).toLocaleDateString('en-GB')}.`);
     return lines;
   }
@@ -349,7 +375,7 @@
   const CACHE_PLAYERS = 30; // oldest are dropped beyond this, to keep storage small
 
   function readCache() {
-    const all = load('cache3', {});
+    const all = load('cache4', {});
     for (const k of Object.keys(all)) if (Date.now() - all[k].at >= CACHE_MS) delete all[k];
     return all;
   }
@@ -358,7 +384,7 @@
     const all = readCache();
     all[id] = entry;
     Object.keys(all).sort((a, b) => all[b].at - all[a].at).slice(CACHE_PLAYERS).forEach((k) => delete all[k]);
-    try { save('cache3', all); } catch (e) { /* storage full: carry on without caching */ }
+    try { save('cache4', all); } catch (e) { /* storage full: carry on without caching */ }
   }
 
   // ---------- UI ----------
@@ -408,6 +434,15 @@
             const a = analysePost(post, state.profile);
             if (a) state.matches.set(a.id, a);
           }
+        }
+      }
+      // Lists name people by ID, and common names can bury them in a name search
+      if (stageName === FIRST) {
+        const r = await search(String(id), 'original_posts', say);
+        state.truncated = state.truncated || r.truncated;
+        for (const post of r.posts) {
+          const a = analysePost(post, state.profile);
+          if (a) state.matches.set(a.id, a);
         }
       }
       if (!state.done.includes(stageName)) state.done.push(stageName);
