@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn - Am I Going To Be Scammed?
 // @namespace    torn-scam-check
-// @version      1.5.0
+// @version      1.7.0
 // @updateURL    https://raw.githubusercontent.com/grifsstuff/TornScamChecker/main/torn-scam-check.user.js
 // @downloadURL  https://raw.githubusercontent.com/grifsstuff/TornScamChecker/main/torn-scam-check.user.js
 // @description  Scam risk check on profiles, private chats and received mail, using the official Torn API (profile + forum search)
@@ -25,14 +25,14 @@
   const KEYWORDS = [
     ['scam',           /\bscam(s|med|mer|mers|ming)?\b/i, 10],
     ['ripped off',     /\brip(ped)?[ -]?(me |us )?off\b|\bripper\b/i, 8],
-    ['stole',          /\b(stole|stolen|steals?|thief|theft)\b/i, 7],
+    ['theft',          /\b(stole|stolen|steals?|stealing|thief|thieves|theif|theft|robbed|emptied)\b/i, 7],
     ['never paid',     /\b(never|didn'?t|did not|hasn'?t|won'?t|refus\w+ to) (pay|paid|return|returned|send|sent|repay|repaid)\b/i, 8],
     ['ran off',        /\b(ran|run|made) off with\b|\bdisappeared with\b|\bkept (my|the) (money|cash|items?|property|company)\b/i, 8],
     ['fake / bait',    /\b(fake|bait[ -]?and[ -]?switch|switched the|swapped the|price switch)\b/i, 5],
     ['buymug',         /\b(buy|bazaar)[ -]?mug(s|ged|ger|ging)?\b/i, 6],
     ['trademug',       /\btrade[ -]?mug(s|ged|ger|ging)?\b/i, 7],
     ['loan / invest',  /\b(loan shark|ponzi|double your|investment scam|defaulted)\b/i, 5],
-    ['warning',        /\b(beware|avoid|do ?n[o']t trust|untrustworthy|blacklist(ed)?|warning)\b/i, 4],
+    ['warning',        /\b(beware|avoid (him|her|them|this (player|guy|person))|do ?n[o']t trust|not to be trusted|untrustworthy|blacklist(ed)?)\b/i, 4],
   ];
 
   // Defences and vouches. These are removed from the text BEFORE keyword matching.
@@ -43,13 +43,74 @@
   const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
   function plain(html) {
-    return new DOMParser().parseFromString(String(html || ''), 'text/html').body.textContent.replace(/\s+/g, ' ');
+    return new DOMParser().parseFromString(String(html || '').replace(/<(br|\/p|\/div|\/li|\/td)[^>]*>/gi, ' $&'), 'text/html').body.textContent.replace(/\s+/g, ' ');
+  }
+
+  // Who did what? Keywords only score when the post ties the accusation to this player.
+  function role(text, title, name) {
+    const N = `(?<![A-Za-z0-9_-])(?:${name})(?: ?\\[\\d+\\])?(?![A-Za-z0-9_-])`;
+    const test = (p) => new RegExp(p, 'i').test(text);
+    const DID = '(?:scammed|steals|stole|robbed|emptied|trade ?mugged|buy ?mugged|ripped (?:me|us|him|her|them) off|never paid|did ?n[o\']t pay|ran off|took (?:my|our|the) )';
+    const accused =
+      test(`${N},? (?:has |had |just |also )?${DID}`) ||
+      test(`(?:scammed|robbed|mugged|ripped off|stolen from \\w+) by ${N}`) ||
+      test(`${N} (?:is |= ?)?(?:an? )?(?:scammer|thief|theif)\\b`) ||
+      test(`\\b(?:scammer|thief|theif|beware(?: of)?|avoid|do ?n[o']t trust) ?:? ${N}`) ||
+      test(`${N}[^.!?]{0,40}not to be trusted`) ||
+      test(`${N}[^.!?]{0,60}\\b(?:after (?:he|she|they) (?:emptied|stole|robbed|scammed)|(?:his|her|their) (?:vault )?theft)`);
+    const victim =
+      test(`\\b(?:scammed|robbed|mugged|stole from|stealing from) ${N}`) ||
+      test(`${N} (?:got|was|were|has been|have been) (?:scammed|robbed|mugged|ripped off)`) ||
+      test(`${N}'s (?:faction )?(?:vault|armou?ry)`);
+    if (accused) return 'accused';
+    if (victim) return 'victim';
+    const inTitle = new RegExp(N, 'i').test(title);
+    return inTitle && KEYWORDS.some(([, re]) => re.test(title.replace(VOUCH, ' '))) ? 'accused' : 'unclear';
+  }
+
+  // Quoted faction log lines showing a player paying or giving themselves faction property
+  function factionLog(text, name) {
+    let money = 0;
+    const pay = new RegExp(`(?<![A-Za-z0-9_-])(?:${name}) was paid \\$([\\d,]+)[^.]{0,80}?from the faction by (?:${name})(?![A-Za-z0-9_-])`, 'gi');
+    for (let m; (m = pay.exec(text));) money += Number(m[1].replace(/,/g, ''));
+    const items = new RegExp(`(?<![A-Za-z0-9_-])(?:${name}) gave [\\d,]+x [^.]{1,40}? to themselves from the faction armou?ry`, 'i').test(text);
+    return { found: money > 0 || items, money };
+  }
+
+  // Largest money figure such as 14b, 500m or $2,000,000
+  function biggestAmount(text) {
+    let best = 0;
+    const re = /\$ ?(\d[\d,]*(?:\.\d+)?) ?([kmb])?(?![\w,])|\b(\d+(?:\.\d+)?) ?([mb]|bil|billion|mil|million)\b/gi;
+    for (let m; (m = re.exec(text));) {
+      const unit = (m[2] || m[4] || '')[0];
+      const n = Number((m[1] || m[3]).replace(/,/g, '')) * ({ k: 1e3, m: 1e6, b: 1e9 }[unit && unit.toLowerCase()] || 1);
+      best = Math.max(best, n);
+    }
+    return best;
+  }
+
+  const money = (n) => n >= 1e9 ? `$${+(n / 1e9).toFixed(2)}b` : n >= 1e6 ? `$${+(n / 1e6).toFixed(1)}m` : `$${n.toLocaleString('en-GB')}`;
+
+  const ADMITS = /\bI(?:['’]m| am|['’]ve| have| just)? (?:stealing|stole|stolen|robbed|emptied|scammed) (?:(?:that|the|your|their|our|my|a) )?(?:[\w'’-]+ ){0,2}?(?:shell|vault|armou?ry|money|funds|faction|company)\b/i;
+
+  function admission(post, title, body) {
+    const said = ADMITS.exec(body);
+    if (!said) return null;
+    return {
+      id: post.id, threadId: post.thread_id, forumId: post.forum_id, title,
+      author: post.author.username, authorId: post.author.id, time: post.created_time,
+      tags: ['own statement'], points: 40, vouches: 0, namedInTitle: false, kind: 'accused',
+      amount: 0, admitted: true, titleOnly: false, vault: false,
+      snippet: body.slice(Math.max(0, said.index - 80), said.index + 160),
+    };
   }
 
   function analysePost(post, target) {
-    if (post.author && post.author.id === target.id) return null; // ignore their own posts
+    const own = !!post.author && post.author.id === target.id;
     const title = String(post.thread_title || '');
     const body = plain(post.content);
+    // Their own posts only count if they say they are taking something
+    if (own) return admission(post, title, body);
     // Whole-token match, so "Bob" doesn't match "Bobby" and ID 123 doesn't match 41234
     const who = new RegExp(`(?<![A-Za-z0-9_-])(${esc(target.name)}|${target.id})(?![A-Za-z0-9_-])`, 'gi');
 
@@ -58,6 +119,7 @@
     while ((m = who.exec(body)) && windows.length < 5) {
       windows.push(body.slice(Math.max(0, m.index - WINDOW), m.index + m[0].length + WINDOW));
     }
+    const saidInBody = windows.length > 0;
     who.lastIndex = 0;
     const namedInTitle = who.test(title);
     if (namedInTitle) windows.push(title + ' ' + body.slice(0, WINDOW * 2));
@@ -69,15 +131,30 @@
     const haystack = (near + ' | ' + title).replace(VOUCH, ' ');
     const hits = KEYWORDS.filter(([, re]) => re.test(haystack));
 
+    const name = `${esc(target.name)}|${target.id}`;
+    const log = factionLog(body, name);
+    const clean = (body + ' ' + title).replace(VOUCH, ' ');
+    const kind = log.found ? 'accused' : role(clean, title, name);
+
     let points = 0;
-    if (hits.length) {
+    let amount = 0;
+    const ageDays = (Date.now() / 1000 - post.created_time) / 86400;
+    if (log.found) {
+      points = ageDays < 730 ? 40 : 25;
+      amount = log.money;
+      hits.unshift(['faction log']);
+    } else if (hits.length && kind === 'accused') {
       const best = Math.max(...hits.map((h) => h[2]));
       points = best + Math.min(4, hits.length - 1);
       if (namedInTitle) points *= 1.8;
-      const ageDays = (Date.now() / 1000 - post.created_time) / 86400;
       points *= ageDays < 180 ? 1 : ageDays < 730 ? 0.6 : 0.3;
       if (post.author && post.author.karma < 10) points *= 0.6;
       if (vouches) points *= 0.5;
+      // Only amounts in the same sentence as their name, so other people's thefts aren't counted
+      const named = new RegExp(`(?<![A-Za-z0-9_-])(?:${name})(?![A-Za-z0-9_-])`, 'i');
+      amount = Math.max(0, ...body.split(/(?<=[.!?])\s+/).filter((x) => named.test(x)).map(biggestAmount));
+      const size = amount >= 1e10 ? 20 : amount >= 1e9 ? 12 : amount >= 1e8 ? 6 : 0;
+      points += size * (vouches ? 0.5 : 1);
     }
     const at = Math.max(0, near.search(who));
     return {
@@ -85,6 +162,7 @@
       author: post.author ? post.author.username : '?',
       authorId: post.author ? post.author.id : 0,
       time: post.created_time, tags: hits.map((h) => h[0]), points, vouches, namedInTitle,
+      kind, amount, proof: log.found, titleOnly: !saidInBody, vault: log.found || /\b(vault|armou?ry)\b/i.test(title + ' ' + near),
       snippet: near.slice(Math.max(0, at - 80), at + 160),
     };
   }
@@ -112,22 +190,32 @@
   // Staff roles that aren't allowed to scam. Civilian, Reporter and every other role are scored normally.
   const EXEMPT_ROLES = ['Admin', 'Officer', 'Moderator', 'Helper', 'Committee'];
 
+  // Replies that don't name them only share the thread title's accusation, so they aren't extra accusers
+  function accusations(matches) {
+    const hits = matches.filter((m) => m.points > 0);
+    const named = new Set(hits.filter((m) => !m.titleOnly).map((m) => m.threadId));
+    return hits.filter((m) => !m.titleOnly || !named.has(m.threadId))
+      .map((m) => (m.titleOnly ? { ...m, authorId: `thread ${m.threadId}` } : m));
+  }
+
   function score(profile, matches) {
     const factors = profileFactors(profile);
     const base = factors.reduce((a, f) => a + f[0], 0);
 
     // Each accuser counts once (their strongest post), so one angry person can't max the score
     const byAuthor = new Map();
-    for (const m of matches) {
+    for (const m of accusations(matches)) {
       if (m.points > 0) byAuthor.set(m.authorId, Math.max(m.points, byAuthor.get(m.authorId) || 0));
     }
     const accusers = byAuthor.size;
     let forum = [...byAuthor.values()].sort((a, b) => b - a).reduce((a, v, i) => a + v / (1 + i * 0.25), 0) * 1.5;
     const vouches = matches.filter((m) => m.vouches && !m.points).length;
     forum = Math.max(0, forum - Math.min(10, vouches * 2));
-    if (accusers === 1) forum = Math.min(forum, 30);
+    if (accusers === 1 && !matches.some((m) => m.proof || m.admitted)) forum = Math.min(forum, 30);
 
-    const total = Math.round(Math.min(100, Math.max(0, base + Math.min(80, forum))));
+    const proof = matches.some((m) => m.proof || m.admitted);
+    let total = Math.round(Math.min(100, Math.max(0, base + Math.min(80, forum))));
+    if (proof) total = Math.max(60, total);
     const label = total >= 60 ? 'HIGH RISK' : total >= 30 ? 'BE CAREFUL' : total >= 15 ? 'Some flags' : 'Few red flags found';
     const colour = total >= 60 ? '#c0392b' : total >= 30 ? '#d68910' : total >= 15 ? '#b7950b' : '#1e8449';
     if (EXEMPT_ROLES.includes(profile.role)) {
@@ -154,6 +242,26 @@
   function save(name, value) {
     if (typeof GM_setValue === 'function') GM_setValue(name, value);
     else localStorage.setItem('scamCheck_' + name, JSON.stringify(value));
+  }
+
+  function summarise(matches) {
+    const hits = accusations(matches);
+    if (!hits.length) return [matches.length ? 'Mentioned, but no post clearly accuses them.' : ''].filter(Boolean);
+    const players = new Set(hits.map((m) => m.authorId)).size;
+    const types = [];
+    if (hits.some((m) => m.vault && m.tags.some((t) => t === 'theft' || t === 'faction log'))) types.push('vault or armoury theft');
+    else if (hits.some((m) => m.tags.includes('theft'))) types.push('theft');
+    for (const [tag, words] of [['trademug', 'trade mugging'], ['buymug', 'buy mugging'], ['loan / invest', 'loan or investment scams'], ['never paid', 'not paying'], ['scam', 'scamming']]) {
+      if (hits.some((m) => m.tags.includes(tag))) types.push(words);
+    }
+    if (hits.every((m) => m.admitted)) return ['Their own post says they are taking faction or company property.', `Most recent: ${new Date(Math.max(...hits.map((m) => m.time)) * 1000).toLocaleDateString('en-GB')}.`];
+    const lines = [`${players} player${players > 1 ? 's allege' : ' alleges'} ${types.slice(0, 3).join(', ') || 'wrongdoing'}.`];
+    const amount = Math.max(...hits.map((m) => m.amount));
+    if (amount) lines.push(`Largest amount linked to them: ${money(amount)}.`);
+    if (hits.some((m) => m.proof)) lines.push('A post quotes faction log lines showing them taking faction property (check it, text can be faked).');
+    if (hits.some((m) => m.admitted)) lines.push('Their own post says they are taking faction or company property.');
+    lines.push(`Most recent: ${new Date(Math.max(...hits.map((m) => m.time)) * 1000).toLocaleDateString('en-GB')}.`);
+    return lines;
   }
 
   // ---------- API ----------
@@ -241,7 +349,7 @@
   const CACHE_PLAYERS = 30; // oldest are dropped beyond this, to keep storage small
 
   function readCache() {
-    const all = load('cache', {});
+    const all = load('cache3', {});
     for (const k of Object.keys(all)) if (Date.now() - all[k].at >= CACHE_MS) delete all[k];
     return all;
   }
@@ -250,7 +358,7 @@
     const all = readCache();
     all[id] = entry;
     Object.keys(all).sort((a, b) => all[b].at - all[a].at).slice(CACHE_PLAYERS).forEach((k) => delete all[k]);
-    try { save('cache', all); } catch (e) { /* storage full: carry on without caching */ }
+    try { save('cache3', all); } catch (e) { /* storage full: carry on without caching */ }
   }
 
   // ---------- UI ----------
@@ -312,6 +420,7 @@
       result.append(el('div', `margin-top:8px;padding:8px;border-radius:4px;background:${s.colour};color:#fff;font-weight:bold;font-size:15px;`,
         `${s.label}: ${s.total}/100`));
       if (lastFound === 0) result.append(el('div', 'margin-top:6px;font-weight:bold;', 'No scam threads found in that search.'));
+      for (const line of summarise(list)) result.append(el('div', 'margin-top:4px;font-weight:bold;', line));
       for (const [pts, why] of s.factors) result.append(el('div', '', `${why}${pts ? ` (${pts > 0 ? '+' : ''}${pts})` : ''}`));
       result.append(el('div', '', `Different players making possible accusations: ${s.accusers}. Vouches/defences: ${s.vouches}.`));
       result.append(el('div', 'opacity:.75;', `Checked: ${state.done.join(', ')}.${state.truncated ? ' Older results were not fetched.' : ''}`));
@@ -330,7 +439,7 @@
         link.target = '_blank';
         link.rel = 'noopener';
         item.append(link,
-          el('div', 'opacity:.75;', `${m.author} · ${new Date(m.time * 1000).toLocaleDateString('en-GB')} · ${m.tags.join(', ') || 'mention only'}`),
+          el('div', 'opacity:.75;', `${m.author} · ${new Date(m.time * 1000).toLocaleDateString('en-GB')} · ${m.points ? m.tags.join(', ') : m.kind === 'victim' ? 'possibly the victim' : 'mention only'}`),
           el('div', '', '...' + m.snippet + '...'));
         scroller.append(item);
       }
