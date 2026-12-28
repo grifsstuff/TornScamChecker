@@ -2,6 +2,7 @@
 // @name         Torn - Am I Going To Be Scammed?
 // @namespace    torn-scam-check
 // @version      1.8.0
+// @author       Grif
 // @updateURL    https://raw.githubusercontent.com/grifsstuff/TornScamChecker/main/torn-scam-check.user.js
 // @downloadURL  https://raw.githubusercontent.com/grifsstuff/TornScamChecker/main/torn-scam-check.user.js
 // @description  Scam risk check on profiles, private chats and received mail, using the official Torn API (profile + forum search)
